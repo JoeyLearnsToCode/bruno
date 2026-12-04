@@ -66,6 +66,7 @@ jobs:
           npm run build:schema-types
           npm run build:bruno-filestore
           npm run build:bruno-sqlite
+          npm run generate:script-api-manifest
         shell: bash
 
       - name: Build web app
