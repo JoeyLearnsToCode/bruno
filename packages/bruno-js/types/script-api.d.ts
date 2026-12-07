@@ -2030,6 +2030,15 @@ export interface GrpcRequest {
    * @category Messages
    */
   readonly message: GrpcMessage;
+  /**
+   * Set the request URL. It may contain `{{variables}}`.
+   *
+   * @param url - The new URL.
+   * @example
+   * bru.grpc.request.setUrl('{{baseUrl}}');
+   * @category URL
+   */
+  setUrl(url: string): void;
 }
 
 /**

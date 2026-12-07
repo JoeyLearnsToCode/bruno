@@ -7,7 +7,6 @@ const { preferencesUtil } = require('../../store/preferences');
 const { getCertsAndProxyConfig, buildCertsAndProxyConfig } = require('./cert-utils');
 const { interpolateString } = require('./interpolate-string');
 const path = require('node:path');
-const prepareGrpcRequest = require('./prepare-grpc-request');
 const { normalizeAndResolvePath } = require('../../utils/filesystem');
 const { configureRequest, buildGrpcRequest, interpolateGrpcRequest } = require('./prepare-grpc-request');
 const { shouldUseProxy } = require('../../utils/proxy-util');
@@ -19,6 +18,54 @@ const { createGrpcScriptOrchestration } = require('./grpc-script-orchestration')
 // Creating grpcClient at module level so it can be accessed from window-all-closed event
 let grpcClient;
 let grpcScriptOrchestration;
+
+/**
+ * Assemble a gRPC request through the pipeline every server-dialing operation shares:
+ * build, run the `beforeCallStart` hook, interpolate, then default the URL scheme. Keeping
+ * this in one place makes reflection and grpcurl honour script mutations (URL and metadata)
+ * exactly as a real call does, instead of preparing the request without running scripts.
+ *
+ * `grpcScriptOrchestration` is assigned when handlers are registered; by the time an IPC
+ * handler invokes this it is always ready.
+ */
+const prepareRequestWithBeforeCallStart = async ({ request, collection, environment, runtimeVariables }) => {
+  const requestCopy = cloneDeep(request);
+  const preparedRequest = await buildGrpcRequest(requestCopy, collection, environment, runtimeVariables);
+
+  const scriptingConfig = get(getBrunoConfig(collection.uid, collection), 'scripts', {});
+  scriptingConfig.runtime = getJsSandboxRuntime(collection);
+  scriptingConfig.cacheModules = false;
+
+  // Attached before the hook runs so `bru.sendRequest` inside it honours the collection's
+  // certificates and proxy, as it does for HTTP scripts.
+  preparedRequest.certsAndProxyConfig = await buildCertsAndProxyConfig({
+    collectionUid: collection.uid,
+    collection,
+    collectionPath: collection.pathname,
+    envVars: preparedRequest.envVars,
+    runtimeVariables,
+    processEnvVars: preparedRequest.processEnvVars,
+    request: preparedRequest
+  });
+
+  await grpcScriptOrchestration.runBeforeCallStart({
+    request: preparedRequest,
+    collection,
+    envVars: preparedRequest.envVars,
+    runtimeVariables,
+    processEnvVars: preparedRequest.processEnvVars,
+    scriptingConfig
+  });
+
+  interpolateGrpcRequest(preparedRequest);
+
+  const protocolRegex = /^([-+\w]{1,25})(:?\/\/|:)/;
+  if (!protocolRegex.test(preparedRequest.url)) {
+    preparedRequest.url = `http://${preparedRequest.url}`;
+  }
+
+  return { preparedRequest, requestCopy, scriptingConfig };
+};
 
 /**
  * Resolve proxy configuration for gRPC requests.
@@ -162,46 +209,19 @@ const registerGrpcEventHandlers = (window) => {
   // Start a new gRPC connection
   ipcMain.handle('grpc:start-connection', async (event, { request, collection, environment, runtimeVariables }) => {
     try {
-      const requestCopy = cloneDeep(request);
-      const preparedRequest = await buildGrpcRequest(requestCopy, collection, environment, runtimeVariables, {});
-
-      const scriptingConfig = get(getBrunoConfig(collection.uid, collection), 'scripts', {});
-      scriptingConfig.runtime = getJsSandboxRuntime(collection);
-      scriptingConfig.cacheModules = false;
-
-      // Attached before the hook runs so `bru.sendRequest` inside it honours the collection's
-      // certificates and proxy, as it does for HTTP scripts.
-      preparedRequest.certsAndProxyConfig = await buildCertsAndProxyConfig({
-        collectionUid: collection.uid,
-        collection,
-        collectionPath: collection.pathname,
-        envVars: preparedRequest.envVars,
-        runtimeVariables,
-        processEnvVars: preparedRequest.processEnvVars,
-        request: preparedRequest
-      });
-
+      let preparedRequest, requestCopy, scriptingConfig;
       try {
-        await grpcScriptOrchestration.runBeforeCallStart({
-          request: preparedRequest,
+        ({ preparedRequest, requestCopy, scriptingConfig } = await prepareRequestWithBeforeCallStart({
+          request,
           collection,
-          envVars: preparedRequest.envVars,
-          runtimeVariables,
-          processEnvVars: preparedRequest.processEnvVars,
-          scriptingConfig
-        });
+          environment,
+          runtimeVariables
+        }));
       } catch (scriptError) {
         // A thrown pre-request script never sends the request; the same holds here. The
         // file/line-mapped card already went out as `grpc:script-error`, so the error is returned
         // rather than thrown — rejecting would toast the same failure a second time.
         return { success: false, error: scriptError.message };
-      }
-
-      interpolateGrpcRequest(preparedRequest);
-
-      const protocolRegex = /^([-+\w]{1,25})(:?\/\/|:)/;
-      if (!protocolRegex.test(preparedRequest.url)) {
-        preparedRequest.url = `http://${preparedRequest.url}`;
       }
 
       // Get certificates and proxy configuration
@@ -405,13 +425,12 @@ const registerGrpcEventHandlers = (window) => {
   // Load methods from server reflection
   ipcMain.handle('grpc:load-methods-reflection', async (event, { request, collection, environment, runtimeVariables }) => {
     try {
-      const requestCopy = cloneDeep(request);
-      const preparedRequest = await prepareGrpcRequest(requestCopy, collection, environment, runtimeVariables);
-
-      const protocolRegex = /^([-+\w]{1,25})(:?\/\/|:)/;
-      if (!protocolRegex.test(preparedRequest.url)) {
-        preparedRequest.url = `http://${preparedRequest.url}`;
-      }
+      const { preparedRequest, requestCopy } = await prepareRequestWithBeforeCallStart({
+        request,
+        collection,
+        environment,
+        runtimeVariables
+      });
 
       // Get certificates and proxy configuration
       const certsAndProxyConfig = await getCertsAndProxyConfig({
@@ -533,13 +552,12 @@ const registerGrpcEventHandlers = (window) => {
   // Generate grpcurl command for a request
   ipcMain.handle('grpc:generate-grpcurl', async (event, { request, collection, environment, runtimeVariables }) => {
     try {
-      const requestCopy = cloneDeep(request);
-      const preparedRequest = await prepareGrpcRequest(requestCopy, collection, environment, runtimeVariables, {});
-
-      const protocolRegex = /^([-+\w]{1,25})(:?\/\/|:)/;
-      if (!protocolRegex.test(preparedRequest.url)) {
-        preparedRequest.url = `http://${preparedRequest.url}`;
-      }
+      const { preparedRequest } = await prepareRequestWithBeforeCallStart({
+        request,
+        collection,
+        environment,
+        runtimeVariables
+      });
 
       const interpolationOptions = {
         envVars: preparedRequest.envVars,

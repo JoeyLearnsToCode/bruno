@@ -15,6 +15,8 @@ const GrpcMessage = require('./grpc-message');
  * The request of a gRPC call: its target, method, metadata and the messages sent.
  */
 class BrunoGrpcRequest {
+  #request;
+
   /**
    * @param {object} request - The prepared gRPC request
    * @param {object} [options]
@@ -28,6 +30,7 @@ class BrunoGrpcRequest {
    *   the model entirely, so `'message' in bru.grpc.request` is `false` there.
    */
   constructor(request, { metadataWritable = false, sentMessages = [], message } = {}) {
+    this.#request = request;
     /**
      * The server address. In `beforeCallStart` its `{{variables}}` are not interpolated yet.
      * @type {string}
@@ -101,6 +104,18 @@ class BrunoGrpcRequest {
     if (message) {
       this.message = new GrpcMessage(message);
     }
+  }
+
+  /**
+   * Set the request URL. It may contain `{{variables}}`.
+   * @param {string} url - The new URL.
+   * @example
+   * bru.grpc.request.setUrl('{{baseUrl}}');
+   * @category URL
+   */
+  setUrl(url) {
+    this.url = url;
+    this.#request.url = url;
   }
 }
 

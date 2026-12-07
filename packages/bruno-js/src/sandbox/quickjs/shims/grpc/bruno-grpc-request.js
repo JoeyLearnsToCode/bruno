@@ -14,6 +14,13 @@ const addBrunoGrpcRequestShimToContext = (vm, request, grpcObject) => {
     value.dispose();
   }
 
+  // request.setUrl — writes back to the live prepared request, as req.setUrl does for HTTP.
+  let setUrl = vm.newFunction('setUrl', function (url) {
+    request.setUrl(vm.dump(url));
+  });
+  vm.setProp(requestObject, 'setUrl', setUrl);
+  setUrl.dispose();
+
   // request.metadata — writable in `beforeCallStart`, read-only in `afterCallEnd`
   const metadataEvalCode = addGrpcMetadataListShimToContext(
     vm,
